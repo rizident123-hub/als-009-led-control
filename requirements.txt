@@ -1,7 +1,8 @@
-# Version: v4.0-app-audio
+# Version: v4.1-dual-audio
 bleak
 customtkinter
 sounddevice
+soundcard
 numpy
 pycaw
 comtypes
