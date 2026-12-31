@@ -1,3 +1,4 @@
+# Version: v3.0-diag
 bleak
 customtkinter
 sounddevice
