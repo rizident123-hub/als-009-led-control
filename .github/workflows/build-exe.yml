@@ -1,5 +1,5 @@
-# Version: v4.0-app-audio
-name: Build Windows EXE (v4.0-app-audio)
+# Version: v4.1-dual-audio
+name: Build Windows EXE (v4.1-dual-audio)
 
 on:
   workflow_dispatch:
@@ -31,16 +31,16 @@ jobs:
 
       - name: Build EXE with PyInstaller
         run: |
-          pyinstaller --onefile --collect-all customtkinter --collect-all sounddevice --name "LED_Control_ALS009_Stream_v4.0-app-audio" led_control.py
+          pyinstaller --onefile --collect-all customtkinter --collect-all sounddevice --collect-all soundcard --collect-all pycaw --collect-all comtypes --name "LED_Control_ALS009_Stream_v4.1-dual-audio" led_control.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LED_Control_ALS009_Stream_v4.0-app-audio_Windows
-          path: dist/LED_Control_ALS009_Stream_v4.0-app-audio.exe
+          name: LED_Control_ALS009_Stream_v4.1-dual-audio_Windows
+          path: dist/LED_Control_ALS009_Stream_v4.1-dual-audio.exe
 
       - name: Publish Release asset on tag
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/LED_Control_ALS009_Stream_v4.0-app-audio.exe
+          files: dist/LED_Control_ALS009_Stream_v4.1-dual-audio.exe
