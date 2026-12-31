@@ -1,5 +1,5 @@
-# Version: v5.0-cyber-pro
-name: Build Windows EXE (v5.0-cyber-pro)
+# Version: v5.1-cyber-spectrum
+name: Build Windows EXE (v5.1-cyber-spectrum)
 
 on:
   workflow_dispatch:
@@ -31,16 +31,16 @@ jobs:
 
       - name: Build EXE with PyInstaller
         run: |
-          pyinstaller --onefile --collect-all customtkinter --collect-all sounddevice --collect-all soundcard --collect-all pycaw --collect-all comtypes --name "LED_Control_ALS009_Stream_v5.0-cyber-pro" led_control.py
+          pyinstaller --onefile --collect-all customtkinter --collect-all sounddevice --collect-all soundcard --collect-all pycaw --collect-all comtypes --name "LED_Control_ALS009_Stream_v5.1-cyber-spectrum" led_control.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LED_Control_ALS009_Stream_v5.0-cyber-pro_Windows
-          path: dist/LED_Control_ALS009_Stream_v5.0-cyber-pro.exe
+          name: LED_Control_ALS009_Stream_v5.1-cyber-spectrum_Windows
+          path: dist/LED_Control_ALS009_Stream_v5.1-cyber-spectrum.exe
 
       - name: Publish Release asset on tag
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/LED_Control_ALS009_Stream_v5.0-cyber-pro.exe
+          files: dist/LED_Control_ALS009_Stream_v5.1-cyber-spectrum.exe
