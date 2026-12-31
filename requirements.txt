@@ -1,4 +1,4 @@
-# Version: v4.1-dual-audio
+# Version: v5.0-cyber-pro
 bleak
 customtkinter
 sounddevice
