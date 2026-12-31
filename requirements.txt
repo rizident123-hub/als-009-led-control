@@ -1,0 +1,5 @@
+bleak
+customtkinter
+sounddevice
+numpy
+pyinstaller
