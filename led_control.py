@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import colorchooser, messagebox
@@ -14,6 +15,7 @@ import numpy as np
 import sounddevice as sd
 from bleak import BleakClient, BleakScanner
 
+APP_VERSION = "v3.0-diag"
 WRITE_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = 8765
@@ -28,6 +30,7 @@ CHANNEL_ORDERS = {
 }
 
 DEFAULT_CONFIG = {
+    "version": APP_VERSION,
     "last_address": "",
     "last_name": "",
     "write_uuid": WRITE_UUID,
@@ -55,6 +58,19 @@ def get_app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def crash_log_path() -> str:
+    return os.path.join(get_app_dir(), "crash.log")
+
+
+def write_crash_log(exc_text: str) -> None:
+    try:
+        with open(crash_log_path(), "w", encoding="utf-8") as f:
+            f.write(f"Version: {APP_VERSION}\n")
+            f.write(exc_text)
+    except Exception:
+        pass
+
+
 def config_path() -> str:
     return os.path.join(get_app_dir(), "als009_config.json")
 
@@ -77,6 +93,7 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     try:
+        cfg["version"] = APP_VERSION
         with open(config_path(), "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -131,6 +148,7 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/status":
             connected = bool(app.client and app.client.is_connected)
             self._send_json(200, {
+                "version": APP_VERSION,
                 "connected": connected,
                 "base_rgb": list(app.base_rgb),
                 "brightness": app.brightness,
@@ -158,4 +176,549 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
             except ValueError:
                 val = 100
             app.root.after(0, lambda: app.set_brightness_value(val))
-            self._send
+            self._send_json(200, {"ok": True, "brightness": val})
+            return
+
+        if parsed.path == "/audio":
+            on = params.get("on", ["1"])[0] == "1"
+            app.root.after(0, lambda: app.toggle_audio_external(on))
+            self._send_json(200, {"ok": True, "audio_reactive": on})
+            return
+
+        if parsed.path == "/flash":
+            rgb = hex_to_rgb(params.get("color", ["ff0000"])[0])
+            try:
+                times = max(1, min(10, int(params.get("times", ["3"])[0])))
+            except ValueError:
+                times = 3
+            app.enqueue_flash(rgb, times)
+            self._send_json(200, {"ok": True, "flash": list(rgb), "times": times})
+            return
+
+        self._send_json(404, {"ok": False, "error": "Unknown endpoint"})
+
+
+class LEDStreamApp:
+    def __init__(self, root: ctk.CTk):
+        self.root = root
+        self.cfg = load_config()
+
+        self.root.title(f"ALS-009 LED Control - Stream Edition ({APP_VERSION})")
+        self.root.geometry("490x790")
+        self.root.resizable(False, False)
+
+        self.loop = asyncio.new_event_loop()
+        self.ble_thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.ble_thread.start()
+
+        self.client = None
+        self.devices = {}
+        self.write_uuid = self.cfg.get("write_uuid", WRITE_UUID)
+        self.base_rgb = tuple(self.cfg.get("base_rgb", [0, 200, 255]))
+        self.brightness = int(self.cfg.get("brightness", 100))
+
+        self.audio_active = False
+        self.audio_stream = None
+        self.last_audio_send = 0.0
+        self.smoothed_level = 0.0
+        self.audio_devices_map = {}
+
+        self.flash_queue = deque()
+        self.flash_lock = threading.Lock()
+        self.flash_active = False
+
+        self.http_server = None
+        self.http_running = False
+        self.closing = False
+
+        self._build_ui()
+        self._load_audio_devices()
+
+        if self.cfg.get("last_address"):
+            self.set_status(f"Auto-connecting to {self.cfg['last_address']}...", "#60a5fa")
+            self._run_coro(self._connect_device(self.cfg["last_address"], silent=True))
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def _run_coro(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def _persist_config(self):
+        self.cfg["write_uuid"] = self.write_uuid
+        self.cfg["channel_order"] = self.channel_order_var.get()
+        self.cfg["base_rgb"] = list(self.base_rgb)
+        self.cfg["brightness"] = int(self.brightness)
+        self.cfg["audio_mode"] = self.audio_mode_var.get()
+        self.cfg["sensitivity"] = float(self.sens_slider.get())
+        self.cfg["bass_only"] = bool(self.bass_only_var.get())
+        save_config(self.cfg)
+
+    def _build_ui(self):
+        pad = {"padx": 14, "pady": 5}
+
+        ctk.CTkLabel(
+            self.root,
+            text=f"ALS-009 - Stream Edition ({APP_VERSION})",
+            font=ctk.CTkFont(size=19, weight="bold"),
+        ).pack(pady=(12, 2))
+
+        self.status_label = ctk.CTkLabel(
+            self.root,
+            text="Status: Disconnected",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(size=12),
+        )
+        self.status_label.pack(pady=(0, 6))
+
+        ble_frame = ctk.CTkFrame(self.root)
+        ble_frame.pack(fill="x", **pad)
+        ctk.CTkLabel(ble_frame, text="1. Bluetooth & Diagnostics", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+
+        scan_row = ctk.CTkFrame(ble_frame, fg_color="transparent")
+        scan_row.pack(fill="x", padx=12, pady=3)
+        self.scan_btn = ctk.CTkButton(scan_row, text="Scan", width=95, command=self.on_scan)
+        self.scan_btn.pack(side="left", padx=(0, 6))
+        self.connect_btn = ctk.CTkButton(scan_row, text="Connect", width=115, fg_color="#0284c7", command=self.on_connect)
+        self.connect_btn.pack(side="left", padx=(0, 6))
+        self.gatt_btn = ctk.CTkButton(scan_row, text="Scan UUIDs", width=110, fg_color="#475569", command=self.on_scan_uuids)
+        self.gatt_btn.pack(side="left")
+
+        default_dev = [f"{self.cfg['last_name']} ({self.cfg['last_address']})"] if self.cfg.get("last_address") else ["Click Scan"]
+        self.device_combo = ctk.CTkComboBox(ble_frame, values=default_dev, width=435)
+        self.device_combo.set(default_dev[0])
+        self.device_combo.pack(padx=12, pady=4)
+
+        uuid_row = ctk.CTkFrame(ble_frame, fg_color="transparent")
+        uuid_row.pack(fill="x", padx=12, pady=(2, 8))
+        ctk.CTkLabel(uuid_row, text="Write UUID:").pack(side="left", padx=(0, 6))
+        self.uuid_entry = ctk.CTkEntry(uuid_row, width=300)
+        self.uuid_entry.insert(0, self.write_uuid)
+        self.uuid_entry.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(uuid_row, text="Apply", width=60, command=self.on_apply_uuid).pack(side="left")
+
+        ctrl_frame = ctk.CTkFrame(self.root)
+        ctrl_frame.pack(fill="x", **pad)
+        ctk.CTkLabel(ctrl_frame, text="2. Color & Channel Sync", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+
+        pwr_row = ctk.CTkFrame(ctrl_frame, fg_color="transparent")
+        pwr_row.pack(fill="x", padx=12, pady=3)
+        ctk.CTkButton(pwr_row, text="ON", width=85, fg_color="#16a34a", hover_color="#15803d", command=lambda: self.send_power(True)).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(pwr_row, text="OFF", width=85, fg_color="#dc2626", hover_color="#b91c1c", command=lambda: self.send_power(False)).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(pwr_row, text="Palette", width=95, command=self.on_color_pick).pack(side="left", padx=(0, 6))
+        self.color_preview = ctk.CTkLabel(pwr_row, text="RGB", width=85, corner_radius=6, fg_color=self._rgb_hex(self.base_rgb))
+        self.color_preview.pack(side="left")
+
+        preset_row = ctk.CTkFrame(ctrl_frame, fg_color="transparent")
+        preset_row.pack(fill="x", padx=12, pady=5)
+        presets = self.cfg.get("presets", DEFAULT_CONFIG["presets"])
+        for name, rgb in list(presets.items())[:4]:
+            rgb_t = tuple(rgb)
+            ctk.CTkButton(
+                preset_row,
+                text=name,
+                width=102,
+                height=28,
+                fg_color=self._rgb_hex(rgb_t),
+                text_color="#000000" if sum(rgb_t) > 480 else "#ffffff",
+                command=lambda c=rgb_t: self.set_base_color(c),
+            ).pack(side="left", padx=2)
+
+        order_row = ctk.CTkFrame(ctrl_frame, fg_color="transparent")
+        order_row.pack(fill="x", padx=12, pady=3)
+        ctk.CTkLabel(order_row, text="Wiring order:").pack(side="left", padx=(0, 8))
+        self.channel_order_var = ctk.StringVar(value=self.cfg.get("channel_order", "GRB"))
+        self.order_menu = ctk.CTkSegmentedButton(
+            order_row,
+            values=list(CHANNEL_ORDERS.keys()),
+            variable=self.channel_order_var,
+            command=self.on_order_change,
+        )
+        self.order_menu.pack(side="left", fill="x", expand=True)
+
+        calib_row = ctk.CTkFrame(ctrl_frame, fg_color="transparent")
+        calib_row.pack(fill="x", padx=12, pady=3)
+        ctk.CTkButton(calib_row, text="Test R", width=70, fg_color="#dc2626", command=lambda: self.send_raw_rgb((255, 0, 0))).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(calib_row, text="Test G", width=70, fg_color="#16a34a", command=lambda: self.send_raw_rgb((0, 255, 0))).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(calib_row, text="Test B", width=70, fg_color="#2563eb", command=lambda: self.send_raw_rgb((0, 0, 255))).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(calib_row, text="Restore Base", width=110, command=lambda: self.set_base_color(self.base_rgb)).pack(side="left")
+
+        self.bright_label = ctk.CTkLabel(ctrl_frame, text=f"Brightness: {self.brightness}%")
+        self.bright_label.pack(anchor="w", padx=12, pady=(2, 0))
+        self.bright_slider = ctk.CTkSlider(ctrl_frame, from_=1, to=100, command=self.on_brightness_slide)
+        self.bright_slider.set(self.brightness)
+        self.bright_slider.pack(fill="x", padx=12, pady=(2, 8))
+
+        audio_frame = ctk.CTkFrame(self.root)
+        audio_frame.pack(fill="x", **pad)
+        ctk.CTkLabel(audio_frame, text="3. Audio Reactive", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+
+        self.audio_combo = ctk.CTkComboBox(audio_frame, values=["Loading..."], width=435)
+        self.audio_combo.pack(padx=12, pady=3)
+
+        sens_row = ctk.CTkFrame(audio_frame, fg_color="transparent")
+        sens_row.pack(fill="x", padx=12, pady=2)
+        ctk.CTkLabel(sens_row, text="Sensitivity:").pack(side="left")
+        self.sens_slider = ctk.CTkSlider(sens_row, from_=1, to=10, width=290)
+        self.sens_slider.set(float(self.cfg.get("sensitivity", 4.0)))
+        self.sens_slider.pack(side="left", padx=10)
+
+        mode_row = ctk.CTkFrame(audio_frame, fg_color="transparent")
+        mode_row.pack(fill="x", padx=12, pady=3)
+        self.audio_mode_var = ctk.StringVar(value=self.cfg.get("audio_mode", "brightness"))
+        ctk.CTkRadioButton(mode_row, text="Brightness pulse", variable=self.audio_mode_var, value="brightness").pack(side="left", padx=(0, 10))
+        ctk.CTkRadioButton(mode_row, text="Volume color", variable=self.audio_mode_var, value="color").pack(side="left", padx=(0, 10))
+        self.bass_only_var = ctk.BooleanVar(value=bool(self.cfg.get("bass_only", False)))
+        ctk.CTkCheckBox(mode_row, text="Bass filter", variable=self.bass_only_var).pack(side="left")
+
+        self.audio_btn = ctk.CTkButton(audio_frame, text="Start Audio Reactive", fg_color="#7c3aed", hover_color="#6d28d9", command=self.toggle_audio)
+        self.audio_btn.pack(fill="x", padx=12, pady=(4, 8))
+
+        stream_frame = ctk.CTkFrame(self.root)
+        stream_frame.pack(fill="x", **pad)
+        ctk.CTkLabel(stream_frame, text="4. Stream HTTP API & Alert Queue", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+
+        srv_row = ctk.CTkFrame(stream_frame, fg_color="transparent")
+        srv_row.pack(fill="x", padx=12, pady=3)
+        self.srv_btn = ctk.CTkButton(srv_row, text="Start API Server", width=190, command=self.toggle_http_server)
+        self.srv_btn.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(srv_row, text="Test Flash (Queue)", width=180, fg_color="#ea580c", hover_color="#c2410c", command=lambda: self.enqueue_flash((255, 0, 0), 3)).pack(side="left")
+
+        ctk.CTkLabel(
+            stream_frame,
+            text=f"http://{HTTP_HOST}:{HTTP_PORT}/flash?color=ff0000&times=3",
+            text_color="#9ca3af",
+            font=ctk.CTkFont(size=11),
+        ).pack(anchor="w", padx=12, pady=(2, 8))
+
+    @staticmethod
+    def _rgb_hex(rgb):
+        return "#{:02x}{:02x}{:02x}".format(*[max(0, min(255, int(v))) for v in rgb])
+
+    def set_status(self, text: str, color: str = "#d1d5db"):
+        if not self.closing:
+            self.root.after(0, lambda: self.status_label.configure(text=f"Status: {text}", text_color=color))
+
+    def on_apply_uuid(self):
+        val = self.uuid_entry.get().strip()
+        if val:
+            self.write_uuid = val
+            self._persist_config()
+            self.set_status(f"UUID updated: {val[:8]}...", "#4ade80")
+
+    def on_order_change(self, _value):
+        self._persist_config()
+        self.send_raw_rgb(self.base_rgb)
+
+    def on_scan(self):
+        self.set_status("Scanning BLE...", "#60a5fa")
+        self.scan_btn.configure(state="disabled")
+        self._run_coro(self._scan_devices())
+
+    async def _scan_devices(self):
+        try:
+            found = await BleakScanner.discover(timeout=5.0)
+            self.devices.clear()
+            items = []
+            for d in found:
+                name = d.name or "Unknown"
+                label = f"{name} ({d.address})"
+                self.devices[label] = (name, d.address)
+                items.append(label)
+
+            def update():
+                if items:
+                    self.device_combo.configure(values=items)
+                    selected = items[0]
+                    for it in items:
+                        if any(k in it.upper() for k in ["ELK", "LED", "BLEDOM", "MELK", "TRIONES", "ALS"]):
+                            selected = it
+                            break
+                    self.device_combo.set(selected)
+                    self.set_status(f"Found: {len(items)}", "#4ade80")
+                else:
+                    self.device_combo.configure(values=["No devices"])
+                    self.device_combo.set("No devices")
+                    self.set_status("No devices", "#f87171")
+                self.scan_btn.configure(state="normal")
+
+            self.root.after(0, update)
+        except Exception as e:
+            self.set_status(f"Scan error: {e}", "#f87171")
+            self.root.after(0, lambda: self.scan_btn.configure(state="normal"))
+
+    def on_connect(self):
+        choice = self.device_combo.get()
+        if choice in self.devices:
+            name, addr = self.devices[choice]
+            self.cfg["last_name"] = name
+        else:
+            addr = self.cfg.get("last_address", "")
+        if not addr:
+            messagebox.showwarning("Warning", "Scan and select a device first.")
+            return
+        self.set_status("Connecting...", "#60a5fa")
+        self._run_coro(self._connect_device(addr, silent=False))
+
+    async def _connect_device(self, address: str, silent: bool = False):
+        try:
+            if self.client and self.client.is_connected:
+                await self.client.disconnect()
+            self.client = BleakClient(address)
+            await self.client.connect()
+            self.cfg["last_address"] = address
+            self._persist_config()
+            self.set_status(f"Connected ({address})", "#4ade80")
+            await self._write_cmd(encode_ble_rgb_packet(self.base_rgb, self.channel_order_var.get(), self.brightness))
+        except Exception as e:
+            if not silent:
+                self.set_status(f"Connect error: {e}", "#f87171")
+            else:
+                self.set_status("Auto-connect skipped (click Scan)", "#9ca3af")
+
+    def on_scan_uuids(self):
+        if not (self.client and self.client.is_connected):
+            messagebox.showwarning("GATT", "Connect to the controller first.")
+            return
+        self._run_coro(self._dump_uuids())
+
+    async def _dump_uuids(self):
+        try:
+            lines = []
+            for srv in self.client.services:
+                for ch in srv.characteristics:
+                    props = ",".join(ch.properties)
+                    if "write" in props or "write-without-response" in props:
+                        lines.append(f"{ch.uuid}  [{props}]")
+            text = "\n".join(lines) if lines else "No writable characteristics found."
+
+            def show():
+                win = ctk.CTkToplevel(self.root)
+                win.title("Writable GATT UUIDs")
+                win.geometry("460x260")
+                box = ctk.CTkTextbox(win, width=430, height=190)
+                box.pack(padx=12, pady=12)
+                box.insert("1.0", text)
+
+            self.root.after(0, show)
+        except Exception as e:
+            self.set_status(f"GATT error: {e}", "#f87171")
+
+    async def _write_cmd(self, data: bytes):
+        if self.client and self.client.is_connected:
+            try:
+                await self.client.write_gatt_char(self.write_uuid, data, response=False)
+            except Exception as e:
+                self.set_status(f"Write error: {e}", "#f87171")
+
+    def send_power(self, on: bool):
+        cmd = bytes([0x7e, 0x00, 0x04, 0xf0 if on else 0x00, 0x00, 0x01 if on else 0x00, 0xff, 0x00, 0xef])
+        self._run_coro(self._write_cmd(cmd))
+
+    def send_raw_rgb(self, rgb):
+        pkt = encode_ble_rgb_packet(rgb, self.channel_order_var.get(), self.brightness)
+        self._run_coro(self._write_cmd(pkt))
+
+    def set_base_color(self, rgb):
+        self.base_rgb = tuple(max(0, min(255, int(v))) for v in rgb)
+        self.color_preview.configure(
+            fg_color=self._rgb_hex(self.base_rgb),
+            text_color="#000000" if sum(self.base_rgb) > 480 else "#ffffff",
+        )
+        self._persist_config()
+        self.send_raw_rgb(self.base_rgb)
+
+    def on_color_pick(self):
+        col = colorchooser.askcolor(color=self._rgb_hex(self.base_rgb), title="Pick color")
+        if col and col[0]:
+            self.set_base_color(col[0])
+
+    def set_brightness_value(self, val: int):
+        self.brightness = max(1, min(100, int(val)))
+        self.bright_slider.set(self.brightness)
+        self.bright_label.configure(text=f"Brightness: {self.brightness}%")
+        self._persist_config()
+        self.send_raw_rgb(self.base_rgb)
+
+    def on_brightness_slide(self, val):
+        self.brightness = max(1, min(100, int(val)))
+        self.bright_label.configure(text=f"Brightness: {self.brightness}%")
+        if self.client and self.client.is_connected:
+            self._persist_config()
+            self.send_raw_rgb(self.base_rgb)
+
+    def _load_audio_devices(self):
+        try:
+            devs = sd.query_devices()
+            items = []
+            for idx, d in enumerate(devs):
+                if d["max_input_channels"] > 0:
+                    label = f"[{idx}] {d['name']}"
+                    self.audio_devices_map[label] = idx
+                    items.append(label)
+            if items:
+                self.audio_combo.configure(values=items)
+                self.audio_combo.set(items[0])
+            else:
+                self.audio_combo.configure(values=["No mic"])
+                self.audio_combo.set("No mic")
+        except Exception as e:
+            self.audio_combo.configure(values=[f"Audio error: {e}"])
+
+    def toggle_audio_external(self, on: bool):
+        if on != self.audio_active:
+            self.toggle_audio()
+
+    def toggle_audio(self):
+        if self.audio_active:
+            self.audio_active = False
+            if self.audio_stream:
+                try:
+                    self.audio_stream.stop()
+                    self.audio_stream.close()
+                except Exception:
+                    pass
+                self.audio_stream = None
+            self.audio_btn.configure(text="Start Audio Reactive", fg_color="#7c3aed")
+            self.send_raw_rgb(self.base_rgb)
+            return
+
+        choice = self.audio_combo.get()
+        if choice not in self.audio_devices_map:
+            messagebox.showwarning("Audio", "No audio input selected.")
+            return
+
+        dev_idx = self.audio_devices_map[choice]
+        try:
+            self.audio_active = True
+            self.audio_stream = sd.InputStream(
+                device=dev_idx,
+                channels=1,
+                samplerate=44100,
+                blocksize=2048,
+                callback=self._audio_callback,
+            )
+            self.audio_stream.start()
+            self.audio_btn.configure(text="Stop Audio Reactive", fg_color="#dc2626")
+            self._persist_config()
+        except Exception as e:
+            self.audio_active = False
+            messagebox.showerror("Audio error", str(e))
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        if self.closing or not self.audio_active or self.flash_active:
+            return
+        if not (self.client and self.client.is_connected):
+            return
+        now = time.time()
+        if now - self.last_audio_send < 0.095:
+            return
+        self.last_audio_send = now
+
+        samples = indata[:, 0].astype(np.float32)
+        if self.bass_only_var.get():
+            fft_vals = np.abs(np.fft.rfft(samples))
+            freqs = np.fft.rfftfreq(len(samples), d=1.0 / 44100.0)
+            bass_mask = freqs <= 220.0
+            rms = float(np.sqrt(np.mean(np.square(fft_vals[bass_mask])))) / max(1.0, len(samples) * 0.25)
+        else:
+            rms = float(np.sqrt(np.mean(np.square(samples))))
+
+        sens = float(self.sens_slider.get())
+        raw_level = min(1.0, rms * sens * 8.0)
+        self.smoothed_level = max(raw_level, self.smoothed_level * 0.72)
+        level = self.smoothed_level
+
+        if self.audio_mode_var.get() == "brightness":
+            factor = max(0.05, level)
+            rgb = tuple(int(c * factor) for c in self.base_rgb)
+        else:
+            if level < 0.35:
+                rgb = (0, int(100 + level * 400), 255)
+            elif level < 0.7:
+                rgb = (int((level - 0.35) * 700), 40, 255)
+            else:
+                rgb = (255, int(max(0, (1.0 - level) * 180)), 40)
+
+        pkt = encode_ble_rgb_packet(rgb, self.channel_order_var.get(), self.brightness)
+        self._run_coro(self._write_cmd(pkt))
+
+    def toggle_http_server(self):
+        if self.http_running:
+            if self.http_server:
+                self.http_server.shutdown()
+                self.http_server.server_close()
+                self.http_server = None
+            self.http_running = False
+            self.srv_btn.configure(text="Start API Server", fg_color=["#3b8ed0", "#1f6aa5"])
+            return
+
+        def serve():
+            try:
+                self.http_server = StreamHTTPServer((HTTP_HOST, HTTP_PORT), StreamRequestHandler, self)
+                self.http_running = True
+                self.root.after(0, lambda: self.srv_btn.configure(text="Stop API Server", fg_color="#16a34a"))
+                self.http_server.serve_forever()
+            except Exception as e:
+                self.http_running = False
+                self.root.after(0, lambda: messagebox.showerror("HTTP API", str(e)))
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def enqueue_flash(self, rgb, times: int = 3):
+        with self.flash_lock:
+            self.flash_queue.append((tuple(rgb), int(times)))
+            if self.flash_active:
+                return
+            self.flash_active = True
+        threading.Thread(target=self._drain_flash_queue, daemon=True).start()
+
+    def _drain_flash_queue(self):
+        order = self.channel_order_var.get()
+        try:
+            while not self.closing:
+                with self.flash_lock:
+                    if not self.flash_queue:
+                        self.flash_active = False
+                        break
+                    rgb, times = self.flash_queue.popleft()
+                for _ in range(times):
+                    self._run_coro(self._write_cmd(encode_ble_rgb_packet(rgb, order, self.brightness)))
+                    time.sleep(0.22)
+                    self._run_coro(self._write_cmd(encode_ble_rgb_packet((0, 0, 0), order, 100)))
+                    time.sleep(0.18)
+                self._run_coro(self._write_cmd(encode_ble_rgb_packet(self.base_rgb, order, self.brightness)))
+        finally:
+            with self.flash_lock:
+                self.flash_active = False
+
+    def on_close(self):
+        self.closing = True
+        self.audio_active = False
+        self._persist_config()
+        if self.audio_stream:
+            try:
+                self.audio_stream.stop()
+                self.audio_stream.close()
+            except Exception:
+                pass
+        if self.http_server:
+            try:
+                self.http_server.shutdown()
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        print(f"Starting ALS-009 LED Control {APP_VERSION}...")
+        root = ctk.CTk()
+        app = LEDStreamApp(root)
+        root.protocol("WM_DELETE_WINDOW", app.on_close)
+        root.mainloop()
+    except Exception:
+        err = traceback.format_exc()
+        write_crash_log(err)
+        print(err)
