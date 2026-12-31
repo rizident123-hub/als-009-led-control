@@ -15,7 +15,21 @@ import numpy as np
 import sounddevice as sd
 from bleak import BleakClient, BleakScanner
 
-APP_VERSION = "v3.0-diag"
+try:
+    import psutil
+    HAS_PSUTIL = True
+except Exception:
+    HAS_PSUTIL = False
+
+try:
+    import pycaw.pycaw as pycaw
+    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+    import comtypes
+    HAS_PYCAW = True
+except Exception:
+    HAS_PYCAW = False
+
+APP_VERSION = "v4.0-app-audio"
 WRITE_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
 HTTP_HOST = "127.0.0.1"
 HTTP_PORT = 8765
@@ -38,6 +52,8 @@ DEFAULT_CONFIG = {
     "base_rgb": [0, 200, 255],
     "brightness": 100,
     "audio_mode": "brightness",
+    "audio_source_type": "mic",
+    "last_app_name": "",
     "sensitivity": 4.0,
     "bass_only": False,
     "presets": {
@@ -155,6 +171,8 @@ class StreamRequestHandler(BaseHTTPRequestHandler):
                 "channel_order": app.channel_order_var.get(),
                 "write_uuid": app.write_uuid,
                 "audio_reactive": app.audio_active,
+                "audio_source_type": app.audio_source_type.get(),
+                "target_app": app.app_combo.get(),
             })
             return
 
@@ -204,7 +222,7 @@ class LEDStreamApp:
         self.cfg = load_config()
 
         self.root.title(f"ALS-009 LED Control - Stream Edition ({APP_VERSION})")
-        self.root.geometry("490x790")
+        self.root.geometry("510x860")
         self.root.resizable(False, False)
 
         self.loop = asyncio.new_event_loop()
@@ -219,6 +237,7 @@ class LEDStreamApp:
 
         self.audio_active = False
         self.audio_stream = None
+        self.app_poll_thread = None
         self.last_audio_send = 0.0
         self.smoothed_level = 0.0
         self.audio_devices_map = {}
@@ -233,6 +252,7 @@ class LEDStreamApp:
 
         self._build_ui()
         self._load_audio_devices()
+        self._refresh_apps_list()
 
         if self.cfg.get("last_address"):
             self.set_status(f"Auto-connecting to {self.cfg['last_address']}...", "#60a5fa")
@@ -251,6 +271,8 @@ class LEDStreamApp:
         self.cfg["base_rgb"] = list(self.base_rgb)
         self.cfg["brightness"] = int(self.brightness)
         self.cfg["audio_mode"] = self.audio_mode_var.get()
+        self.cfg["audio_source_type"] = self.audio_source_type.get()
+        self.cfg["last_app_name"] = self.app_combo.get()
         self.cfg["sensitivity"] = float(self.sens_slider.get())
         self.cfg["bass_only"] = bool(self.bass_only_var.get())
         save_config(self.cfg)
@@ -286,14 +308,14 @@ class LEDStreamApp:
         self.gatt_btn.pack(side="left")
 
         default_dev = [f"{self.cfg['last_name']} ({self.cfg['last_address']})"] if self.cfg.get("last_address") else ["Click Scan"]
-        self.device_combo = ctk.CTkComboBox(ble_frame, values=default_dev, width=435)
+        self.device_combo = ctk.CTkComboBox(ble_frame, values=default_dev, width=455)
         self.device_combo.set(default_dev[0])
         self.device_combo.pack(padx=12, pady=4)
 
         uuid_row = ctk.CTkFrame(ble_frame, fg_color="transparent")
         uuid_row.pack(fill="x", padx=12, pady=(2, 8))
         ctk.CTkLabel(uuid_row, text="Write UUID:").pack(side="left", padx=(0, 6))
-        self.uuid_entry = ctk.CTkEntry(uuid_row, width=300)
+        self.uuid_entry = ctk.CTkEntry(uuid_row, width=320)
         self.uuid_entry.insert(0, self.write_uuid)
         self.uuid_entry.pack(side="left", padx=(0, 6))
         ctk.CTkButton(uuid_row, text="Apply", width=60, command=self.on_apply_uuid).pack(side="left")
@@ -318,7 +340,7 @@ class LEDStreamApp:
             ctk.CTkButton(
                 preset_row,
                 text=name,
-                width=102,
+                width=106,
                 height=28,
                 fg_color=self._rgb_hex(rgb_t),
                 text_color="#000000" if sum(rgb_t) > 480 else "#ffffff",
@@ -352,15 +374,27 @@ class LEDStreamApp:
 
         audio_frame = ctk.CTkFrame(self.root)
         audio_frame.pack(fill="x", **pad)
-        ctk.CTkLabel(audio_frame, text="3. Audio Reactive", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
+        ctk.CTkLabel(audio_frame, text="3. Audio Reactive (Mic or Specific App)", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
 
-        self.audio_combo = ctk.CTkComboBox(audio_frame, values=["Loading..."], width=435)
+        src_row = ctk.CTkFrame(audio_frame, fg_color="transparent")
+        src_row.pack(fill="x", padx=12, pady=2)
+        self.audio_source_type = ctk.StringVar(value=self.cfg.get("audio_source_type", "mic"))
+        ctk.CTkRadioButton(src_row, text="Mic / Cable", variable=self.audio_source_type, value="mic").pack(side="left", padx=(0, 14))
+        ctk.CTkRadioButton(src_row, text="Specific App (Spotify / Game)", variable=self.audio_source_type, value="app").pack(side="left")
+
+        self.audio_combo = ctk.CTkComboBox(audio_frame, values=["Loading..."], width=455)
         self.audio_combo.pack(padx=12, pady=3)
+
+        app_row = ctk.CTkFrame(audio_frame, fg_color="transparent")
+        app_row.pack(fill="x", padx=12, pady=3)
+        self.app_combo = ctk.CTkComboBox(app_row, values=["Spotify.exe"], width=345)
+        self.app_combo.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(app_row, text="Refresh Apps", width=100, command=self._refresh_apps_list).pack(side="left")
 
         sens_row = ctk.CTkFrame(audio_frame, fg_color="transparent")
         sens_row.pack(fill="x", padx=12, pady=2)
         ctk.CTkLabel(sens_row, text="Sensitivity:").pack(side="left")
-        self.sens_slider = ctk.CTkSlider(sens_row, from_=1, to=10, width=290)
+        self.sens_slider = ctk.CTkSlider(sens_row, from_=1, to=10, width=310)
         self.sens_slider.set(float(self.cfg.get("sensitivity", 4.0)))
         self.sens_slider.pack(side="left", padx=10)
 
@@ -370,10 +404,14 @@ class LEDStreamApp:
         ctk.CTkRadioButton(mode_row, text="Brightness pulse", variable=self.audio_mode_var, value="brightness").pack(side="left", padx=(0, 10))
         ctk.CTkRadioButton(mode_row, text="Volume color", variable=self.audio_mode_var, value="color").pack(side="left", padx=(0, 10))
         self.bass_only_var = ctk.BooleanVar(value=bool(self.cfg.get("bass_only", False)))
-        ctk.CTkCheckBox(mode_row, text="Bass filter", variable=self.bass_only_var).pack(side="left")
+        ctk.CTkCheckBox(mode_row, text="Bass filter (Mic)", variable=self.bass_only_var).pack(side="left")
 
         self.audio_btn = ctk.CTkButton(audio_frame, text="Start Audio Reactive", fg_color="#7c3aed", hover_color="#6d28d9", command=self.toggle_audio)
-        self.audio_btn.pack(fill="x", padx=12, pady=(4, 8))
+        self.audio_btn.pack(fill="x", padx=12, pady=(4, 4))
+
+        self.level_bar = ctk.CTkProgressBar(audio_frame, width=455)
+        self.level_bar.set(0.0)
+        self.level_bar.pack(padx=12, pady=(2, 8))
 
         stream_frame = ctk.CTkFrame(self.root)
         stream_frame.pack(fill="x", **pad)
@@ -566,6 +604,86 @@ class LEDStreamApp:
         except Exception as e:
             self.audio_combo.configure(values=[f"Audio error: {e}"])
 
+    def _refresh_apps_list(self):
+        if not HAS_PYCAW:
+            self.app_combo.configure(values=["Install pycaw & psutil"])
+            self.app_combo.set("Install pycaw & psutil")
+            return
+        names = set()
+        try:
+            comtypes.CoInitialize()
+            sessions = AudioUtilities.GetAllSessions()
+            for s in sessions:
+                if s.Process:
+                    try:
+                        names.add(s.Process.name())
+                    except Exception:
+                        pass
+        except Exception as e:
+            names.add(f"Error: {e}")
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+        sorted_names = sorted(names) if names else ["No active audio apps"]
+        self.app_combo.configure(values=sorted_names)
+        last_app = self.cfg.get("last_app_name", "")
+        if last_app in sorted_names:
+            self.app_combo.set(last_app)
+        else:
+            self.app_combo.set(sorted_names[0])
+
+    def _apply_audio_level(self, raw_level: float):
+        self.smoothed_level = max(raw_level, self.smoothed_level * 0.72)
+        level = max(0.0, min(1.0, self.smoothed_level))
+        self.root.after(0, lambda l=level: self.level_bar.set(l))
+
+        if self.flash_active or not (self.client and self.client.is_connected):
+            return
+
+        if self.audio_mode_var.get() == "brightness":
+            factor = max(0.05, level)
+            rgb = tuple(int(c * factor) for c in self.base_rgb)
+        else:
+            if level < 0.35:
+                rgb = (0, int(100 + level * 400), 255)
+            elif level < 0.7:
+                rgb = (int((level - 0.35) * 700), 40, 255)
+            else:
+                rgb = (255, int(max(0, (1.0 - level) * 180)), 40)
+
+        pkt = encode_ble_rgb_packet(rgb, self.channel_order_var.get(), self.brightness)
+        self._run_coro(self._write_cmd(pkt))
+
+    def _app_audio_worker(self, target_name: str):
+        try:
+            comtypes.CoInitialize()
+            while not self.closing and self.audio_active and self.audio_source_type.get() == "app":
+                peak_max = 0.0
+                sessions = AudioUtilities.GetAllSessions()
+                for s in sessions:
+                    if s.Process:
+                        try:
+                            if s.Process.name().lower() == target_name.lower():
+                                meter = s._ctl.QueryInterface(IAudioMeterInformation)
+                                val = float(meter.GetPeakValue())
+                                if val > peak_max:
+                                    peak_max = val
+                        except Exception:
+                            pass
+                sens = float(self.sens_slider.get())
+                raw_level = min(1.0, peak_max * (0.4 + sens * 0.25))
+                self._apply_audio_level(raw_level)
+                time.sleep(0.095)
+        except Exception as e:
+            self.set_status(f"App audio error: {e}", "#f87171")
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
     def toggle_audio_external(self, on: bool):
         if on != self.audio_active:
             self.toggle_audio()
@@ -580,8 +698,25 @@ class LEDStreamApp:
                 except Exception:
                     pass
                 self.audio_stream = None
+            self.level_bar.set(0.0)
             self.audio_btn.configure(text="Start Audio Reactive", fg_color="#7c3aed")
             self.send_raw_rgb(self.base_rgb)
+            return
+
+        src = self.audio_source_type.get()
+        if src == "app":
+            if not HAS_PYCAW:
+                messagebox.showerror("App Audio", "pycaw is not installed in this build.")
+                return
+            target = self.app_combo.get()
+            if not target or target.startswith(("No active", "Install ", "Error:")):
+                messagebox.showwarning("App Audio", "Select a running audio app first (click Refresh Apps).")
+                return
+            self.audio_active = True
+            self.audio_btn.configure(text="Stop Audio Reactive", fg_color="#dc2626")
+            self._persist_config()
+            self.app_poll_thread = threading.Thread(target=self._app_audio_worker, args=(target,), daemon=True)
+            self.app_poll_thread.start()
             return
 
         choice = self.audio_combo.get()
@@ -607,9 +742,7 @@ class LEDStreamApp:
             messagebox.showerror("Audio error", str(e))
 
     def _audio_callback(self, indata, frames, time_info, status):
-        if self.closing or not self.audio_active or self.flash_active:
-            return
-        if not (self.client and self.client.is_connected):
+        if self.closing or not self.audio_active or self.audio_source_type.get() != "mic":
             return
         now = time.time()
         if now - self.last_audio_send < 0.095:
@@ -627,22 +760,7 @@ class LEDStreamApp:
 
         sens = float(self.sens_slider.get())
         raw_level = min(1.0, rms * sens * 8.0)
-        self.smoothed_level = max(raw_level, self.smoothed_level * 0.72)
-        level = self.smoothed_level
-
-        if self.audio_mode_var.get() == "brightness":
-            factor = max(0.05, level)
-            rgb = tuple(int(c * factor) for c in self.base_rgb)
-        else:
-            if level < 0.35:
-                rgb = (0, int(100 + level * 400), 255)
-            elif level < 0.7:
-                rgb = (int((level - 0.35) * 700), 40, 255)
-            else:
-                rgb = (255, int(max(0, (1.0 - level) * 180)), 40)
-
-        pkt = encode_ble_rgb_packet(rgb, self.channel_order_var.get(), self.brightness)
-        self._run_coro(self._write_cmd(pkt))
+        self._apply_audio_level(raw_level)
 
     def toggle_http_server(self):
         if self.http_running:
