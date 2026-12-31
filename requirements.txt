@@ -1,6 +1,9 @@
-# Version: v3.0-diag
+# Version: v4.0-app-audio
 bleak
 customtkinter
 sounddevice
 numpy
+pycaw
+comtypes
+psutil
 pyinstaller
